@@ -48,25 +48,56 @@ class CodeMapper:
                 source_files.append(file_path)
         return source_files
 
-    def run_clang_ast_dump(self, source_file: str, compile_args: List[str]) -> Optional[Dict[str, Any]]:
+    def run_clang_ast_dump(self, source_file: str, compile_args: List[str], working_dir: str = None) -> Optional[Dict[str, Any]]:
         """
         Run clang AST dump for a source file.
 
         Args:
-            source_file: Path to the source file
+            source_file: Path to the source file (can be relative to working_dir)
             compile_args: Compilation arguments from compile_commands.json
+            working_dir: Working directory for the command (from compile_commands.json)
 
         Returns:
             Parsed AST as dictionary or None on failure
         """
         try:
             # Build clang command with AST dump in JSON format
-            cmd = ['clang', '-Xclang', '-ast-dump=json', '-fsyntax-only']
+            cmd = [
+                'clang',
+                '-Xclang', '-ast-dump=json',
+                '-fsyntax-only',
+                '-Wno-unknown-warning-option',
+                '-Wno-error=unknown-warning-option',
+                '-Wno-error'
+            ]
 
-            # Add compilation flags (filter out output-related flags)
-            for arg in compile_args:
-                if not arg.startswith('-o'):
-                    cmd.append(arg)
+            # Add compilation flags (filter out output-related and build-system flags)
+            skip_next = False
+            for i, arg in enumerate(compile_args):
+                if skip_next:
+                    skip_next = False
+                    continue
+
+                # Skip output files
+                if arg.startswith('-o'):
+                    continue
+
+                # Skip -c flag (compile without linking) - conflicts with -fsyntax-only
+                if arg == '-c':
+                    continue
+
+                # Skip dependency generation flags and their arguments
+                if arg in ['-MF', '-MT', '-MQ']:
+                    skip_next = True
+                    continue
+                if arg in ['-MD', '-MMD']:
+                    continue
+
+                # Skip arguments that look like build artifacts
+                if arg.endswith(('.o', '.o.d', '.a', '.so')):
+                    continue
+
+                cmd.append(arg)
 
             cmd.append(source_file)
 
@@ -75,14 +106,27 @@ class CodeMapper:
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=60
+                timeout=60,
+                cwd=working_dir
             )
 
             if result.returncode != 0:
-                print(f"Warning: clang failed for {source_file}: {result.stderr}")
+                # Only show first line of error to reduce noise
+                error_lines = result.stderr.split('\n')
+                first_error = error_lines[0] if error_lines else 'Unknown error'
+                print(f"Warning: clang failed for {source_file}: {first_error}")
                 return None
 
-            return json.loads(result.stdout)
+            stdout = result.stdout.lstrip()
+            json_start = stdout.find('{')
+
+            if json_start == -1:
+                print(f"Warning: No JSON AST found for {source_file}")
+                return None
+
+            decoder = json.JSONDecoder()
+            ast_data, _ = decoder.raw_decode(stdout[json_start:])
+            return ast_data
 
         except subprocess.TimeoutExpired:
             print(f"Warning: Timeout processing {source_file}")
@@ -461,6 +505,18 @@ class CodeMapper:
             if not source_file or not source_file.endswith(('.c', '.cpp', '.cc', '.cxx', '.C')):
                 continue
 
+            # Skip subprojects and external dependencies
+            if 'subprojects/' in source_file or '/subprojects/' in source_file:
+                continue
+
+            # Resolve source file path relative to the directory in compile_commands
+            directory = entry.get('directory', '')
+            if directory and not os.path.isabs(source_file):
+                source_file = os.path.join(directory, source_file)
+
+            # Normalize the path
+            source_file = os.path.normpath(source_file)
+
             # Get compilation arguments
             command = entry.get('command', '')
             if command:
@@ -469,15 +525,16 @@ class CodeMapper:
                 arguments = entry.get('arguments', [])
                 compile_args = arguments[1:] if arguments else []  # Skip compiler name
 
-            # Run AST dump
-            ast = self.run_clang_ast_dump(source_file, compile_args)
+            # Run AST dump with working directory
+            ast = self.run_clang_ast_dump(source_file, compile_args, directory)
 
             if ast is None:
                 failed += 1
                 continue
 
-            # Extract declarations
-            declarations = self.extract_global_declarations(ast, source_file)
+            # Extract declarations (use absolute path for file operations)
+            abs_source_file = os.path.join(directory, source_file) if directory and not os.path.isabs(source_file) else source_file
+            declarations = self.extract_global_declarations(ast, abs_source_file)
 
             # Generate and save index
             markdown = self.generate_index_markdown(source_file, declarations)
